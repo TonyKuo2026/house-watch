@@ -46,6 +46,7 @@ jobs:
         id: watch
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_OWNER_WEBHOOK_URL: ${{ secrets.DISCORD_OWNER_WEBHOOK_URL }}
           LINE_TOKEN: ${{ secrets.LINE_TOKEN }}
           LINE_TO: ${{ secrets.LINE_TO }}
           TEST_LINE: ${{ inputs.test_line }}

@@ -6,6 +6,11 @@ const STATE_FILE = 'state.json';
 const CONFIG = {
   DISCORD_WEBHOOK_URL: process.env.DISCORD_WEBHOOK_URL, // 從 GitHub Secrets 讀取，不要寫在這裡
 
+  // 屋主自售要發到另一個 Discord 頻道時才設定；沒設定就發在原頻道，但一定是獨立的訊息
+  DISCORD_OWNER_WEBHOOK_URL: process.env.DISCORD_OWNER_WEBHOOK_URL,
+  OWNER_SCAN_MIN: 60,         // 每幾分鐘完整掃一次屋主自售清單（抓降價）
+  OWNER_MAX_PAGES: 5,
+
   // LINE：兩個都有設定才會發送，沒設定就只發 Discord
   LINE_TOKEN: process.env.LINE_TOKEN, // Channel access token，從 GitHub Secrets 讀取
   LINE_TO: process.env.LINE_TO,       // 收件的使用者 ID（U 開頭）或群組 ID（C 開頭）
@@ -74,6 +79,8 @@ store.seeded = store.seeded || {};
 store.pending = store.pending || [];
 store.fp = store.fp || {};
 store.linePending = store.linePending || [];
+store.ownerPending = store.ownerPending || []; // 屋主自售待送清單，和仲介物件分開
+store.ownerPrice = store.ownerPrice || {};     // 屋主自售物件的最近開價，用來判斷降價
 
 async function httpRequest({ method = 'GET', url, headers = {}, body, json }) {
   const res = await fetch(url, {
@@ -88,6 +95,38 @@ async function httpRequest({ method = 'GET', url, headers = {}, body, json }) {
 }
 
 // ---------- 591 ----------
+function parse591(h, src) {
+  if (!h || !h.houseid || h.is_newhouse || String(h.type) !== '2') return null;
+  const sec = h.section_name || src.name;
+  if (sec !== src.name) return null;
+  const fl = String(h.floor || '').match(/B?(\d+)F?(?:~\d+F?)?\/(\d+)F/);
+  return {
+    key: `591-${h.houseid}`, source: '591', district: sec,
+    owner: /^屋主/.test(String(h.nick_name || '')), // 591 的刊登身分：屋主／仲介／代理人
+    title: h.title || '',
+    priceNum: num(h.price), areaNum: num(h.area),
+    floorNum: fl ? +fl[1] : null, totalFloorNum: fl ? +fl[2] : null,
+    info: [h.room, h.area ? `${h.area}坪` : '', h.floor, h.showhouseage].filter(Boolean).join('｜'),
+    address: `${sec}${h.address || ''}`,
+    url: `https://sale.591.com.tw/home/house/detail/2/${h.houseid}.html`,
+  };
+}
+
+// 591「屋主刊登」清單，數量少，整份看完才抓得到降價
+async function fetch591Owner(src) {
+  const out = new Map();
+  for (let page = 0; page < CONFIG.OWNER_MAX_PAGES; page++) {
+    const url = `https://bff-house.591.com.tw/v1/web/sale/list?type=2&category=1&shType=host&regionid=3&section=${src.section}&order=posttime_desc&firstRow=${page * 30}`;
+    const res = await httpRequest({ url, headers: { 'User-Agent': UA, Accept: 'application/json' } });
+    const data = res && res.data;
+    if (!data || !Array.isArray(data.house_list)) throw new Error('591 屋主清單格式改變');
+    for (const h of data.house_list) { const it = parse591(h, src); if (it && it.owner) out.set(it.key, it); }
+    if ((page + 1) * 30 >= (num(data.total) || 0) || !data.house_list.length) break;
+    await sleep(rand(1000, 2000));
+  }
+  return [...out.values()];
+}
+
 async function fetch591(src, firstTime) {
   const out = [];
   const maxPages = firstTime ? 1 : CONFIG.P591_MAX_PAGES;
@@ -98,21 +137,10 @@ async function fetch591(src, firstTime) {
     const list = (res && res.data && res.data.house_list) || [];
     let hitSeen = false;
     for (const h of list) {
-      if (!h || !h.houseid || h.is_newhouse || String(h.type) !== '2') continue;
-      const sec = h.section_name || src.name;
-      if (sec !== src.name) continue;
-      const key = `591-${h.houseid}`;
-      if (store.seen[key]) hitSeen = true;
-      const fl = String(h.floor || '').match(/B?(\d+)F?(?:~\d+F?)?\/(\d+)F/);
-      out.push({
-        key, source: '591', district: sec,
-        title: h.title || '',
-        priceNum: num(h.price), areaNum: num(h.area),
-        floorNum: fl ? +fl[1] : null, totalFloorNum: fl ? +fl[2] : null,
-        info: [h.room, h.area ? `${h.area}坪` : '', h.floor, h.showhouseage].filter(Boolean).join('｜'),
-        address: `${sec}${h.address || ''}`,
-        url: `https://sale.591.com.tw/home/house/detail/2/${h.houseid}.html`,
-      });
+      const it = parse591(h, src);
+      if (!it) continue;
+      if (store.seen[it.key]) hitSeen = true;
+      out.push(it);
     }
     if (hitSeen || list.length < 20) break; // 已經接到看過的物件，就不用再往後翻
     await sleep(rand(800, 1500));
@@ -239,6 +267,16 @@ function findDuplicate(it) {
 
 // ---------- Discord ----------
 const COLORS = { '591': 0xff8000, '永慶': 0xc8102e, '信義': 0x00964b };
+const OWNER_COLOR = 0x8e44ad;
+function toOwnerEmbed(it) {
+  const drop = it.oldPrice ? `📉 ${it.oldPrice.toLocaleString()}萬 → ${it.priceNum.toLocaleString()}萬（降 ${(it.oldPrice - it.priceNum).toLocaleString()}萬，${((1 - it.priceNum / it.oldPrice) * 100).toFixed(1)}%）` : '';
+  return {
+    title: `【屋主自售｜${it.district}】${it.oldPrice ? '降價 ' : ''}${it.title}`.slice(0, 250),
+    url: it.url,
+    description: [drop || (it.priceNum ? `💰 ${it.priceNum.toLocaleString()}萬` : ''), it.info, it.address ? `📍 ${it.address}` : '', it.alsoAgent ? '同一間也有仲介在賣' : ''].filter(Boolean).join('\n').slice(0, 1000),
+    color: OWNER_COLOR,
+  };
+}
 function toEmbed(it) {
   return {
     title: `【${it.source}｜${it.district}】${it.title}`.slice(0, 250),
@@ -247,9 +285,9 @@ function toEmbed(it) {
     color: COLORS[it.source] || 0x5865f2,
   };
 }
-async function postDiscord(body) {
+async function postDiscord(body, url = CONFIG.DISCORD_WEBHOOK_URL) {
   for (let attempt = 0; attempt < 3; attempt++) {
-    try { await httpRequest({ method: 'POST', url: CONFIG.DISCORD_WEBHOOK_URL, body, json: true }); return; }
+    try { await httpRequest({ method: 'POST', url, body, json: true }); return; }
     catch (e) {
       if (String(e.httpCode) === '429') { await sleep(3000); continue; } // 被限速就等一下再送
       throw e;
@@ -257,11 +295,11 @@ async function postDiscord(body) {
   }
   throw new Error('Discord 一直限速，下次再送');
 }
-async function pushDiscord(items, header) {
+async function pushDiscord(items, header, embed = toEmbed, url) {
   for (let i = 0; i < items.length; i += 10) { // 每則訊息最多 10 張卡片
-    const body = { embeds: items.slice(i, i + 10).map(toEmbed) };
+    const body = { embeds: items.slice(i, i + 10).map(embed) };
     if (i === 0 && header) body.content = header;
-    await postDiscord(body);
+    await postDiscord(body, url);
     await sleep(1200);
   }
 }
@@ -269,17 +307,19 @@ async function pushDiscord(items, header) {
 // ---------- LINE ----------
 const lineEnabled = () => Boolean(CONFIG.LINE_TOKEN && CONFIG.LINE_TO);
 const lineText = (it) => [
-  `【${it.source}｜${it.district}】${it.title}`,
-  [it.priceNum ? `${it.priceNum.toLocaleString()}萬` : '', it.info].filter(Boolean).join('｜'),
+  `【${it.owner ? '屋主自售' : it.source}｜${it.district}】${it.title}`,
+  [it.priceNum ? `${it.oldPrice ? `降價 ${it.oldPrice.toLocaleString()} → ` : ''}${it.priceNum.toLocaleString()}萬` : '', it.info].filter(Boolean).join('｜'),
   it.address, it.url,
 ].filter(Boolean).join('\n').slice(0, 1000);
 // 一次發送最多 5 個對話框、每個 5000 字；一次發送只算「收件人數」則。裝不下的留到下次
 function buildLine(items) {
-  const texts = [`🏠 新物件彙整`];
+  const texts = [items[0].owner ? '🙋 屋主自售' : '🏠 新物件彙整'];
   let used = 0;
-  for (const it of items) {
-    const t = lineText(it), last = texts.length - 1;
-    if (texts[last].length + t.length + 2 <= 4500) texts[last] += `\n\n${t}`;
+  for (const it of items) { // 屋主自售排在最前面，和仲介物件分成不同對話框
+    let t = lineText(it);
+    const last = texts.length - 1, change = used > 0 && Boolean(items[used - 1].owner) !== Boolean(it.owner);
+    if (change) t = `🏠 新物件彙整\n\n${t}`;
+    if (!change && texts[last].length + t.length + 2 <= 4500) texts[last] += `\n\n${t}`;
     else if (texts.length < 5) texts.push(t);
     else break;
     used++;
@@ -302,6 +342,7 @@ async function flushLine(now) {
   if (store.lineSlot === slot) return 0;
   let used = 0;
   if (store.linePending.length) {
+    store.linePending.sort((a, b) => Boolean(b.owner) - Boolean(a.owner));
     const b = buildLine(store.linePending);
     await postLine(b.messages);
     used = b.used;
@@ -309,6 +350,10 @@ async function flushLine(now) {
   }
   store.lineSlot = slot;
   return used;
+}
+
+async function pushOwners(items, header) {
+  await pushDiscord(items, header, toOwnerEmbed, CONFIG.DISCORD_OWNER_WEBHOOK_URL || undefined);
 }
 
 // ---------- 存檔（每輪檢查完就推回 GitHub，中途停掉也不會遺失） ----------
@@ -373,6 +418,9 @@ async function checkOnce() {
 
   if (CONFIG.TEST_SEND) {
     const sample = results.flatMap((r) => r.items.slice(0, 2));
+    const owners = [];
+    for (const s of CONFIG.SOURCES_591) { try { owners.push(...(await fetch591Owner(s)).slice(0, 2)); } catch (e) { log.push(`屋主自售 ${s.name} 失敗：${e.message}`); } }
+    if (owners.length) await pushOwners(owners, '🙋 屋主自售（測試）');
     await pushDiscord(sample, `✅ 測試成功！目前抓到：${counts.map((c) => `${c.src} ${c.ok ? c.n + '筆' : '失敗'}`).join('、')}`);
     return { test: true, log, counts };
   }
@@ -380,7 +428,7 @@ async function checkOnce() {
   // 舊格式（毫秒時間戳）轉成天數
   for (const k of Object.keys(store.seen)) if (store.seen[k] > 1e7) store.seen[k] = Math.floor(store.seen[k] / 864e5);
 
-  const newItems = [], dups = [];
+  const newItems = [], ownerItems = [], dups = [];
   let excluded = 0;
   for (const r of results) {
     if (!r.ok || r.items.length === 0) continue;
@@ -390,22 +438,53 @@ async function checkOnce() {
       if (isNew && isExcluded(it)) excluded++; // 只是不通知，仍會記錄
       else if (isNew) {
         const dupOf = findDuplicate(it);
-        if (dupOf) dups.push(`${it.key}＝${dupOf}`); else newItems.push(it);
+        if (it.owner && !(dupOf && store.ownerPrice[dupOf])) ownerItems.push({ ...it, alsoAgent: Boolean(dupOf) }); // 仲介也有刊登時照樣通知
+        else if (dupOf) dups.push(`${it.key}＝${dupOf}`); else newItems.push(it);
       }
+      if (it.owner && it.priceNum && !store.ownerPrice[it.key]) store.ownerPrice[it.key] = it.priceNum;
       store.seen[it.key] = today; // 記錄「最後一次看到」的日期，掛賣再久也不會被重複通知
       if (it.areaNum && it.priceNum) store.fp[it.key] = fpOf(it);
     }
     store.seeded[r.srcKey] = true; // 第一次只記錄現有物件，不推播
   }
 
+  // 屋主自售：完整清單比對新刊登與降價（第一次只記錄）
+  let ownerCount = null, ownerDrops = 0;
+  if (!store.ownerNextAt || now >= store.ownerNextAt) {
+    ownerCount = 0;
+    for (const s of CONFIG.SOURCES_591) {
+      const seedKey = `OWNER-${s.section}`;
+      try {
+        const list = await fetch591Owner(s);
+        ownerCount += list.length;
+        for (const it of list) {
+          const old = store.ownerPrice[it.key];
+          if (!isExcluded(it)) {
+            if (old && it.priceNum && it.priceNum < old) { ownerItems.push({ ...it, oldPrice: old }); ownerDrops++; }
+            else if (!old && !store.seen[it.key] && store.seeded[seedKey]) ownerItems.push(it);
+          }
+          if (it.priceNum) store.ownerPrice[it.key] = it.priceNum;
+          store.seen[it.key] = today;
+          if (it.areaNum && it.priceNum) store.fp[it.key] = fpOf(it);
+        }
+        store.seeded[seedKey] = true;
+      } catch (e) { log.push(`屋主自售 ${s.name} 失敗：${e.message}`); }
+      await sleep(rand(800, 1500));
+    }
+    store.ownerNextAt = now + CONFIG.OWNER_SCAN_MIN * 60e3;
+  }
+
   // 下架超過 90 天的物件才刪掉紀錄
   for (const k of Object.keys(store.seen)) if (today - store.seen[k] > 90) { delete store.seen[k]; delete store.fp[k]; }
   for (const k of Object.keys(store.fp)) if (!store.seen[k]) delete store.fp[k];
 
+  for (const k of Object.keys(store.ownerPrice)) if (!store.seen[k]) delete store.ownerPrice[k];
+
+  store.ownerPending = [...store.ownerPending, ...ownerItems].slice(-300);
   store.pending.push(...newItems);
   if (store.pending.length > 300) store.pending = store.pending.slice(-300);
 
-  if (lineEnabled()) store.linePending = [...store.linePending, ...newItems].slice(-300);
+  if (lineEnabled()) store.linePending = [...store.linePending, ...ownerItems, ...newItems].slice(-300);
 
   // 永慶太久沒成功的警告／恢復通知
   const notices = [];
@@ -419,6 +498,16 @@ async function checkOnce() {
   }
   for (const text of notices) {
     try { await postDiscord({ content: text }); } catch (e) { log.push(`警告訊息傳送失敗：${e.message}`); }
+  }
+
+  let ownerPushed = 0;
+  if (store.ownerPending.length) {
+    try {
+      const batch = store.ownerPending;
+      await pushOwners(batch, `🙋 **屋主自售** ${batch.length} 筆`);
+      ownerPushed = batch.length;
+      store.ownerPending = [];
+    } catch (e) { log.push(`屋主自售傳送失敗，下次再試：${e.message}`); }
   }
 
   let pushed = 0;
@@ -439,7 +528,7 @@ async function checkOnce() {
   }
 
   saveAndPush();
-  return { newFound: newItems.length, pushed, linePushed, excluded, duplicatesSkipped: dups, ycChecked: ycTried, ycOk: ycTried ? ycAllOk : null, syFull, log, counts };
+  return { newFound: newItems.length, pushed, ownerCount, ownerDrops, ownerPushed, linePushed, excluded, duplicatesSkipped: dups, ycChecked: ycTried, ycOk: ycTried ? ycAllOk : null, syFull, log, counts };
 }
 
 // ---------- 主程式：在 LOOP_MINUTES 內，每 CHECK_EVERY_MIN 分鐘檢查一次 ----------
