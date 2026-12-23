@@ -1,0 +1,38 @@
+name: 實價登錄成交通知
+
+on:
+  schedule:
+    # 內政部每月 1、11、21 日更新；每天看三次，有新資料才通知
+    - cron: '41 1,6,11 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: house-deals
+  cancel-in-progress: false
+
+jobs:
+  deals:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: 比對新成交
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_DEAL_WEBHOOK_URL: ${{ secrets.DISCORD_DEAL_WEBHOOK_URL }}
+        run: node deals.js
+      - name: 存紀錄
+        run: |
+          git config user.name "house-watch-bot"
+          git config user.email "house-watch-bot@users.noreply.github.com"
+          git add deals.json
+          git diff --cached --quiet && exit 0
+          git commit -q -m "更新成交紀錄"
+          for i in 1 2 3 4 5; do git pull -q --rebase && git push -q && exit 0; sleep 5; done
+          exit 1

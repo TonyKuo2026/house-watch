@@ -1,6 +1,7 @@
 // 591＋永慶＋信義 新莊/泰山 新物件 → Discord 通知（GitHub Actions 版）
 const fs = require('fs');
 const { execSync } = require('child_process');
+const Land = require('./land.js');
 const STATE_FILE = 'state.json';
 // ================== 設定區（只需要改這裡） ==================
 const CONFIG = {
@@ -10,6 +11,11 @@ const CONFIG = {
   DISCORD_OWNER_WEBHOOK_URL: process.env.DISCORD_OWNER_WEBHOOK_URL,
   OWNER_SCAN_MIN: 60,         // 每幾分鐘完整掃一次屋主自售清單（抓降價）
   OWNER_MAX_PAGES: 5,
+
+  // 塭仔圳在售土地（範圍設定在 zones.js）
+  DISCORD_LAND_WEBHOOK_URL: process.env.DISCORD_LAND_WEBHOOK_URL, // 選填：另開土地頻道
+  LAND_SCAN_MIN: 60,          // 每幾分鐘掃一次
+  LAND_MAX_PAGES: 5,
 
   // LINE：兩個都有設定才會發送，沒設定就只發 Discord
   LINE_TOKEN: process.env.LINE_TOKEN, // Channel access token，從 GitHub Secrets 讀取
@@ -80,6 +86,8 @@ store.pending = store.pending || [];
 store.fp = store.fp || {};
 store.linePending = store.linePending || [];
 store.ownerPending = store.ownerPending || []; // 屋主自售待送清單，和仲介物件分開
+store.land = store.land || {};                 // 塭仔圳在售土地：{ 價格, 坪數, 區, 最後看到日期 }
+store.landPending = store.landPending || [];
 store.ownerPrice = store.ownerPrice || {};     // 屋主自售物件的最近開價，用來判斷降價
 
 async function httpRequest({ method = 'GET', url, headers = {}, body, json }) {
@@ -203,6 +211,36 @@ async function fetchYC(src) {
   return [...all.values()].filter((it) => pagesSeen[it.key] === 1);
 }
 
+// ---------- 塭仔圳在售土地 ----------
+async function fetchLand(log) {
+  const items = [], ok = {};
+  for (const s of CONFIG.SOURCES_591) {
+    try {
+      const all = new Map();
+      for (let p = 1; p <= CONFIG.LAND_MAX_PAGES; p++) {
+        const html = await httpRequest({ url: `https://land.591.com.tw/list?type=2&region=3&section=${s.section}&page=${p}`, headers: BROWSER_HEADERS, json: false });
+        const list = Land.parse591Land(String(html));
+        if (p === 1 && !list.length) throw new Error('讀不到資料');
+        const before = all.size;
+        for (const it of list) all.set(it.key, it);
+        if (list.length < 30 || all.size === before) break;
+        await sleep(rand(1500, 3000));
+      }
+      items.push(...all.values()); ok[`591-${s.name}`] = all.size;
+    } catch (e) { log.push(`591 土地 ${s.name} 失敗：${e.message}`); }
+    await sleep(rand(1500, 3000));
+  }
+  for (const s of CONFIG.SOURCES_SY) {
+    try {
+      const html = await httpRequest({ url: `https://www.sinyi.com.tw/buy/list/land-type/NewTaipei-city/${s.zip}-zip/publish-desc/1`, headers: BROWSER_HEADERS, json: false });
+      const list = Land.parseSinyiLand(String(html), s.name);
+      items.push(...list); ok[`信義-${s.name}`] = list.length;
+    } catch (e) { log.push(`信義土地 ${s.name} 失敗：${e.message}`); }
+    await sleep(rand(1500, 3000));
+  }
+  return { items: items.map((it) => ({ ...it, zone: Land.zoneOf(it) })).filter((it) => it.zone), ok };
+}
+
 // ---------- 信義 ----------
 async function fetchSY(src, fullScan) {
   const out = [];
@@ -275,6 +313,21 @@ function toOwnerEmbed(it) {
     url: it.url,
     description: [drop || (it.priceNum ? `💰 ${it.priceNum.toLocaleString()}萬` : ''), it.info, it.address ? `📍 ${it.address}` : '', it.alsoAgent ? '同一間也有仲介在賣' : ''].filter(Boolean).join('\n').slice(0, 1000),
     color: OWNER_COLOR,
+  };
+}
+function toLandEmbed(it) {
+  const unit = it.priceNum && it.areaNum ? `每坪 ${(it.priceNum / it.areaNum).toFixed(1)}萬` : '';
+  return {
+    title: `【塭仔圳土地｜${it.source}${it.owner ? '・地主自售' : ''}】${it.oldPrice ? '降價 ' : ''}${it.title}`.slice(0, 250),
+    url: it.url,
+    description: [
+      it.oldPrice ? `📉 ${it.oldPrice.toLocaleString()}萬 → ${it.priceNum.toLocaleString()}萬（降 ${(it.oldPrice - it.priceNum).toLocaleString()}萬）` : (it.priceNum ? `💰 ${it.priceNum.toLocaleString()}萬` : ''),
+      [it.areaNum ? `${it.areaNum.toLocaleString()}坪` : '', unit, it.info].filter(Boolean).join('｜'),
+      `📍 ${it.district} ${it.place}`,
+      it.zone === 'mention' ? '⚠️ 只有標題提到塭仔圳，位置要再確認' : '',
+      it.dupOf ? `可能和這筆是同一塊：${it.dupOf}` : '',
+    ].filter(Boolean).join('\n').slice(0, 1000),
+    color: 0x8d6e63,
   };
 }
 function toEmbed(it) {
@@ -474,6 +527,24 @@ async function checkOnce() {
     store.ownerNextAt = now + CONFIG.OWNER_SCAN_MIN * 60e3;
   }
 
+  // 塭仔圳在售土地：新刊登與降價；第一次先把目前在售的整份發一次
+  let landCount = null;
+  if (!store.landNextAt || now >= store.landNextAt) {
+    const { items, ok } = await fetchLand(log);
+    landCount = { ...ok, 塭仔圳: items.length };
+    const urlOf = (k) => (k.startsWith('L591-') ? `https://land.591.com.tw/sale/${k.slice(5)}` : `https://www.sinyi.com.tw/buy/house/${k.slice(4)}`);
+    for (const it of items) {
+      const old = store.land[it.key];
+      if (!old) {
+        const dup = Object.entries(store.land).find(([k, v]) => Land.sameLand(it, { key: k, district: v.d, areaNum: v.a }));
+        store.landPending.push({ ...it, dupOf: dup ? urlOf(dup[0]) : null });
+      } else if (old.p && it.priceNum && it.priceNum < old.p) store.landPending.push({ ...it, oldPrice: old.p });
+      store.land[it.key] = { p: it.priceNum || (old && old.p) || null, a: it.areaNum, d: it.district, t: today };
+    }
+    for (const k of Object.keys(store.land)) if (today - store.land[k].t > 90) delete store.land[k];
+    store.landNextAt = now + CONFIG.LAND_SCAN_MIN * 60e3;
+  }
+
   // 下架超過 90 天的物件才刪掉紀錄
   for (const k of Object.keys(store.seen)) if (today - store.seen[k] > 90) { delete store.seen[k]; delete store.fp[k]; }
   for (const k of Object.keys(store.fp)) if (!store.seen[k]) delete store.fp[k];
@@ -510,6 +581,16 @@ async function checkOnce() {
     } catch (e) { log.push(`屋主自售傳送失敗，下次再試：${e.message}`); }
   }
 
+  let landPushed = 0;
+  if (store.landPending.length) {
+    try {
+      const batch = store.landPending;
+      await pushDiscord(batch, `🌱 **塭仔圳土地** ${batch.length} 筆`, toLandEmbed, CONFIG.DISCORD_LAND_WEBHOOK_URL || undefined);
+      landPushed = batch.length;
+      store.landPending = [];
+    } catch (e) { log.push(`土地傳送失敗，下次再試：${e.message}`); }
+  }
+
   let pushed = 0;
   if (store.pending.length) {
     const batch = store.pending;
@@ -528,7 +609,7 @@ async function checkOnce() {
   }
 
   saveAndPush();
-  return { newFound: newItems.length, pushed, ownerCount, ownerDrops, ownerPushed, linePushed, excluded, duplicatesSkipped: dups, ycChecked: ycTried, ycOk: ycTried ? ycAllOk : null, syFull, log, counts };
+  return { newFound: newItems.length, pushed, ownerCount, ownerDrops, ownerPushed, landCount, landPushed, linePushed, excluded, duplicatesSkipped: dups, ycChecked: ycTried, ycOk: ycTried ? ycAllOk : null, syFull, log, counts };
 }
 
 // ---------- 主程式：在 LOOP_MINUTES 內，每 CHECK_EVERY_MIN 分鐘檢查一次 ----------
