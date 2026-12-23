@@ -32,6 +32,7 @@ const CONFIG = {
 
   CHECK_EVERY_MIN: 10,        // 每幾分鐘檢查一次
   LOOP_MINUTES: 110,          // 每次 GitHub 執行持續循環多久（下一次排程會接手）
+  MAX_WAIT_MIN: 300,          // 清晨啟動時，最多等幾分鐘到 8 點
   SKIP_HOURS: [0, 8],         // 台灣時間 0:00~8:00 不檢查
 
   P591_MAX_PAGES: 5,          // 591 最多往後翻幾頁（補齊漏掉的新物件）
@@ -39,7 +40,7 @@ const CONFIG = {
   SY_MAX_PAGES: 80,           // 信義每天一次完整掃描的頁數上限
 
   YC_MAX_PAGES: 30,           // 永慶每區最多翻幾頁
-  YC_OK_INTERVAL_MIN: [60, 120],  // 永慶成功後，下次檢查間隔（分鐘，隨機）
+  YC_OK_INTERVAL_MIN: [175, 185], // 永慶成功後，約 3 小時抓一次（分鐘，隨機）
   YC_FAIL_RETRY_MIN: [10, 20],    // 永慶失敗後，多久重試（分鐘，隨機）
   YC_WARN_HOURS: 6,               // 永慶超過幾小時都沒成功就傳警告
 
@@ -451,6 +452,14 @@ async function main() {
     return;
   }
   if (CONFIG.TEST_SEND) { console.log(JSON.stringify(await checkOnce(), null, 2)); return; }
+  // 清晨被排程叫醒：等到 8 點就結束，由接力啟動當天第一輪；離 8 點太久就直接結束
+  if (isSkipHour(start)) {
+    const tw = new Date(start + 8 * 3600e3);
+    const waitMin = CONFIG.SKIP_HOURS[1] * 60 - (tw.getUTCHours() * 60 + tw.getUTCMinutes());
+    if (waitMin <= CONFIG.MAX_WAIT_MIN) { console.log(`還沒到 8 點，等 ${waitMin} 分鐘`); await sleep(waitMin * 60e3); }
+    else console.log('休息時段，結束');
+    return;
+  }
   while (Date.now() - start < CONFIG.LOOP_MINUTES * 60e3) {
     const t0 = Date.now();
     if (isSkipHour(t0)) { console.log(`台灣時間 ${twHour(t0)} 點，休息時段不檢查，結束`); break; }

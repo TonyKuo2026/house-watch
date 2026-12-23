@@ -2,7 +2,9 @@ name: 新物件通知
 
 on:
   schedule:
-    - cron: '*/10 0-15 * * *'   # 只在台灣時間 8:00~23:59 啟動（GitHub 用 UTC 時間）
+    # 台灣時間 3:00~23:59（GitHub 用 UTC）。排程常延遲好幾小時，所以平常靠最後的「接力」步驟，
+    # 排程只負責每天清晨叫醒，以及中斷時補上
+    - cron: '7-59/10 19-23,0-15 * * *'
   workflow_dispatch:
     inputs:
       test:
@@ -16,6 +18,7 @@ on:
 
 permissions:
   contents: write
+  actions: write   # 接力啟動下一次需要
 
 # 同時只跑一個；下一次排程會排隊，等這次結束後立刻接手
 concurrency:
@@ -26,7 +29,7 @@ concurrency:
 jobs:
   watch:
     runs-on: ubuntu-latest
-    timeout-minutes: 130   # 每次執行內部循環約 110 分鐘，每 10 分鐘檢查一次
+    timeout-minutes: 330   # 平常約 110 分鐘；清晨啟動時最多先等 5 小時到 8 點
     steps:
       - uses: actions/checkout@v5
 
@@ -40,6 +43,7 @@ jobs:
           git config user.email "house-watch-bot@users.noreply.github.com"
 
       - name: 檢查新物件（循環）
+        id: watch
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           LINE_TOKEN: ${{ secrets.LINE_TOKEN }}
@@ -58,4 +62,16 @@ jobs:
             git commit -m "更新物件紀錄"
             git pull --rebase
             git push
+          fi
+
+      # 監測正常結束才接力（出錯就不接，避免一直重跑）；半夜 0~8 點不接
+      - name: 接力啟動下一次
+        if: ${{ !cancelled() && steps.watch.outcome == 'success' && inputs.test != true && inputs.test_line != true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$(TZ=Asia/Taipei date +%-H)" -ge 8 ]; then
+            gh workflow run watch.yml --repo "$GITHUB_REPOSITORY" --ref main
+          else
+            echo "休息時段，不接力"
           fi
