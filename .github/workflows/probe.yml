@@ -1,0 +1,4 @@
+name: probe
+on: { push: { branches: [probe] } }
+permissions: { contents: read }
+jobs: { p: { runs-on: ubuntu-latest, timeout-minutes: 5, steps: [ { uses: actions/checkout@v5 }, { run: "curl -sS -o a.zip 'https://plvr.land.moi.gov.tw/Download?type=zip&fileName=lvr_landcsv.zip' && unzip -qo a.zip f_lvr_land_a.csv && node -e \"const D=require('./deals.js');D.parseCsv(require('fs').readFileSync('f_lvr_land_a.csv','utf8')).forEach(r=>{const x=D.pick(r,false);if(x&&x.group==='禾蓮心家園')console.log('ROW',D.line(x),r['建築完成年月'],r['總樓層數'])})\"" } ] } }
