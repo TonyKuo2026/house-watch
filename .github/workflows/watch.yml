@@ -9,13 +9,18 @@ on:
         description: '測試：把各區最新 2 筆傳到 Discord'
         type: boolean
         default: false
+      test_line:
+        description: '測試：只傳一則訊息到 LINE'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 # 同時只跑一個；下一次排程會排隊，等這次結束後立刻接手
 concurrency:
-  group: house-watch
+  # LINE 測試用獨立群組，不必等正在跑的監測結束
+  group: ${{ inputs.test_line && 'house-watch-line-test' || 'house-watch' }}
   cancel-in-progress: false
 
 jobs:
@@ -37,11 +42,14 @@ jobs:
       - name: 檢查新物件（循環）
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          LINE_TOKEN: ${{ secrets.LINE_TOKEN }}
+          LINE_TO: ${{ secrets.LINE_TO }}
+          TEST_LINE: ${{ inputs.test_line }}
           TEST_SEND: ${{ inputs.test }}
         run: node watch.js
 
       - name: 補存最後的紀錄
-        if: ${{ always() && inputs.test != true }}
+        if: ${{ always() && inputs.test != true && inputs.test_line != true }}
         run: |
           git add state.json
           if git diff --cached --quiet; then

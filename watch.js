@@ -6,6 +6,11 @@ const STATE_FILE = 'state.json';
 const CONFIG = {
   DISCORD_WEBHOOK_URL: process.env.DISCORD_WEBHOOK_URL, // 從 GitHub Secrets 讀取，不要寫在這裡
 
+  // LINE：兩個都有設定才會發送，沒設定就只發 Discord
+  LINE_TOKEN: process.env.LINE_TOKEN, // Channel access token，從 GitHub Secrets 讀取
+  LINE_TO: process.env.LINE_TO,       // 收件的使用者 ID（U 開頭）或群組 ID（C 開頭）
+  LINE_HOURS: [12, 20],               // 台灣時間幾點彙整發送（免費方案每月 200 則，群組照人數計）
+
   // 591 行政區代碼（新北市 regionid=3）：新莊區=44、泰山區=45
   SOURCES_591: [
     { name: '新莊區', section: 44 },
@@ -39,6 +44,7 @@ const CONFIG = {
   DUP_AREA_TOLERANCE: 0.2,    // 坪
   DUP_PRICE_TOLERANCE: 0.03,  // 3%
 
+  TEST_LINE: process.env.TEST_LINE === 'true', // 只發一則 LINE 測試訊息，不抓資料
   TEST_SEND: process.env.TEST_SEND === 'true', // 在 GitHub 手動執行時勾選「測試」即可
 };
 // ============================================================
@@ -63,6 +69,7 @@ store.seen = store.seen || {};
 store.seeded = store.seeded || {};
 store.pending = store.pending || [];
 store.fp = store.fp || {};
+store.linePending = store.linePending || [];
 
 async function httpRequest({ method = 'GET', url, headers = {}, body, json }) {
   const res = await fetch(url, {
@@ -244,6 +251,51 @@ async function pushDiscord(items, header) {
   }
 }
 
+// ---------- LINE ----------
+const lineEnabled = () => Boolean(CONFIG.LINE_TOKEN && CONFIG.LINE_TO);
+const lineText = (it) => [
+  `【${it.source}｜${it.district}】${it.title}`,
+  [it.priceNum ? `${it.priceNum.toLocaleString()}萬` : '', it.info].filter(Boolean).join('｜'),
+  it.address, it.url,
+].filter(Boolean).join('\n').slice(0, 1000);
+// 一次發送最多 5 個對話框、每個 5000 字；一次發送只算「收件人數」則。裝不下的留到下次
+function buildLine(items) {
+  const texts = [`🏠 新物件彙整`];
+  let used = 0;
+  for (const it of items) {
+    const t = lineText(it), last = texts.length - 1;
+    if (texts[last].length + t.length + 2 <= 4500) texts[last] += `\n\n${t}`;
+    else if (texts.length < 5) texts.push(t);
+    else break;
+    used++;
+  }
+  return { used, messages: texts.map((text) => ({ type: 'text', text })) };
+}
+async function postLine(messages) {
+  const res = await fetch('https://api.line.me/v2/bot/message/push', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${CONFIG.LINE_TOKEN}` },
+    body: JSON.stringify({ to: CONFIG.LINE_TO, messages }),
+  });
+  if (!res.ok) throw new Error(`LINE HTTP ${res.status} ${(await res.text()).slice(0, 200)}`);
+}
+// 到了彙整時間才發；失敗不影響 Discord，物件留著下一輪再試
+async function flushLine(now) {
+  const slots = CONFIG.LINE_HOURS.filter((h) => twHour(now) >= h);
+  if (!slots.length) return 0;
+  const slot = `${new Date(now + 8 * 3600e3).toISOString().slice(0, 10)}-${Math.max(...slots)}`;
+  if (store.lineSlot === slot) return 0;
+  let used = 0;
+  if (store.linePending.length) {
+    const b = buildLine(store.linePending);
+    await postLine(b.messages);
+    used = b.used;
+    store.linePending = store.linePending.slice(used);
+  }
+  store.lineSlot = slot;
+  return used;
+}
+
 // ---------- 存檔（每輪檢查完就推回 GitHub，中途停掉也不會遺失） ----------
 function saveAndPush() {
   fs.writeFileSync(STATE_FILE, JSON.stringify(store));
@@ -336,6 +388,8 @@ async function checkOnce() {
   store.pending.push(...newItems);
   if (store.pending.length > 300) store.pending = store.pending.slice(-300);
 
+  if (lineEnabled()) store.linePending = [...store.linePending, ...newItems].slice(-300);
+
   // 永慶太久沒成功的警告／恢復通知
   const notices = [];
   if (!store.ycLastOk) store.ycLastOk = now;
@@ -362,13 +416,24 @@ async function checkOnce() {
     }
   }
 
+  let linePushed = 0;
+  if (lineEnabled()) {
+    try { linePushed = await flushLine(now); } catch (e) { log.push(`LINE 傳送失敗，下次再試：${e.message}`); }
+  }
+
   saveAndPush();
-  return { newFound: newItems.length, pushed, duplicatesSkipped: dups, ycChecked: ycTried, ycOk: ycTried ? ycAllOk : null, syFull, log, counts };
+  return { newFound: newItems.length, pushed, linePushed, duplicatesSkipped: dups, ycChecked: ycTried, ycOk: ycTried ? ycAllOk : null, syFull, log, counts };
 }
 
 // ---------- 主程式：在 LOOP_MINUTES 內，每 CHECK_EVERY_MIN 分鐘檢查一次 ----------
 async function main() {
   const start = Date.now();
+  if (CONFIG.TEST_LINE) {
+    if (!lineEnabled()) throw new Error('還沒設定 LINE_TOKEN 或 LINE_TO（GitHub → Settings → Secrets and variables → Actions）');
+    await postLine([{ type: 'text', text: '✅ 測試成功！之後新物件會彙整傳到這裡。' }]);
+    console.log('LINE 測試訊息已送出');
+    return;
+  }
   if (CONFIG.TEST_SEND) { console.log(JSON.stringify(await checkOnce(), null, 2)); return; }
   while (Date.now() - start < CONFIG.LOOP_MINUTES * 60e3) {
     const t0 = Date.now();
