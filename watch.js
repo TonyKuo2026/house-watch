@@ -27,6 +27,9 @@ const CONFIG = {
     { name: '泰山區', zip: 243 },
   ],
 
+  // 不要通知的路段，例如 ['中正路', '新北大道七段']；只想排除某一區就寫 '泰山區中正路'
+  EXCLUDE_ROADS: [],
+
   CHECK_EVERY_MIN: 10,        // 每幾分鐘檢查一次
   LOOP_MINUTES: 110,          // 每次 GitHub 執行持續循環多久（下一次排程會接手）
   SKIP_HOURS: [0, 8],         // 台灣時間 0:00~8:00 不檢查
@@ -205,6 +208,17 @@ async function fetchSY(src, fullScan) {
   return out;
 }
 
+// ---------- 排除路段 ----------
+const normRoad = (t) => String(t || '').replace(/[\s\-－,，]/g, '').replace(/臺/g, '台')
+  .replace(/([1-9])段/g, (_, d) => `${'一二三四五六七八九'[d - 1]}段`);
+function isExcluded(it) {
+  const addr = normRoad(it.address);
+  return CONFIG.EXCLUDE_ROADS.some((x) => {
+    const road = normRoad(x);
+    return road && (addr.includes(road) || (road.startsWith(it.district) && addr.includes(it.district) && addr.includes(road.slice(it.district.length) || road)));
+  });
+}
+
 // ---------- 判定同一間房子 ----------
 const fpOf = (it) => [it.district, it.areaNum, it.floorNum, it.totalFloorNum, it.priceNum];
 function sameHouse(a, b) {
@@ -366,12 +380,14 @@ async function checkOnce() {
   for (const k of Object.keys(store.seen)) if (store.seen[k] > 1e7) store.seen[k] = Math.floor(store.seen[k] / 864e5);
 
   const newItems = [], dups = [];
+  let excluded = 0;
   for (const r of results) {
     if (!r.ok || r.items.length === 0) continue;
     const firstTime = !store.seeded[r.srcKey];
     for (const it of r.items) {
       const isNew = !store.seen[it.key] && !firstTime;
-      if (isNew) {
+      if (isNew && isExcluded(it)) excluded++; // 只是不通知，仍會記錄
+      else if (isNew) {
         const dupOf = findDuplicate(it);
         if (dupOf) dups.push(`${it.key}＝${dupOf}`); else newItems.push(it);
       }
@@ -422,7 +438,7 @@ async function checkOnce() {
   }
 
   saveAndPush();
-  return { newFound: newItems.length, pushed, linePushed, duplicatesSkipped: dups, ycChecked: ycTried, ycOk: ycTried ? ycAllOk : null, syFull, log, counts };
+  return { newFound: newItems.length, pushed, linePushed, excluded, duplicatesSkipped: dups, ycChecked: ycTried, ycOk: ycTried ? ycAllOk : null, syFull, log, counts };
 }
 
 // ---------- 主程式：在 LOOP_MINUTES 內，每 CHECK_EVERY_MIN 分鐘檢查一次 ----------
