@@ -39,7 +39,8 @@ const CONFIG = {
   ],
 
   // 不要通知的路段，例如 ['中正路', '新北大道七段']；只想排除某一區就寫 '泰山區中正路'
-  EXCLUDE_ROADS: ['民安西路', '民安路', '建安街', '天祥街', '雙鳳路', '新建巷', '新生巷'],
+  EXCLUDE_ROADS: ['民安西路', '民安路', '建安街', '天祥街', '雙鳳路', '新建巷', '新生巷', '西盛街', '民本街'],
+  NOTIFY_SINYI_NEW: false,    // 信義新上架要不要通知（false＝只用來比對重複，不另外通知）
 
   CHECK_EVERY_MIN: 10,        // 每幾分鐘檢查一次
   LOOP_MINUTES: 110,          // 每次 GitHub 執行持續循環多久（下一次排程會接手）
@@ -297,6 +298,12 @@ function sameHouse(a, b) {
   // 有一邊沒有樓層資料：坪數、價格要更接近才算
   return Math.abs(aa - ab) <= 0.05 && Math.abs(pa - pb) / Math.max(pa, pb) <= 0.01;
 }
+// 信義有在賣同一間（屋主自售遇到這種情況就不通知）
+function findSinyiDuplicate(it) {
+  const f = fpOf(it);
+  for (const [k, g] of Object.entries(store.fp)) if (k !== it.key && k.startsWith('SY-') && sameHouse(f, g)) return k;
+  return null;
+}
 function findDuplicate(it) {
   const f = fpOf(it);
   for (const [k, g] of Object.entries(store.fp)) if (k !== it.key && sameHouse(f, g)) return k;
@@ -470,7 +477,7 @@ async function checkOnce() {
   const counts = results.map((r) => ({ src: r.srcKey, ok: r.ok, n: r.items.length }));
 
   if (CONFIG.TEST_SEND) {
-    const sample = results.flatMap((r) => r.items.slice(0, 2));
+    const sample = results.filter((r) => CONFIG.NOTIFY_SINYI_NEW || !r.srcKey.startsWith('SY-')).flatMap((r) => r.items.slice(0, 2));
     const owners = [];
     for (const s of CONFIG.SOURCES_591) { try { owners.push(...(await fetch591Owner(s)).slice(0, 2)); } catch (e) { log.push(`屋主自售 ${s.name} 失敗：${e.message}`); } }
     if (owners.length) await pushOwners(owners, '🙋 屋主自售（測試）');
@@ -489,9 +496,12 @@ async function checkOnce() {
     for (const it of r.items) {
       const isNew = !store.seen[it.key] && !firstTime;
       if (isNew && isExcluded(it)) excluded++; // 只是不通知，仍會記錄
+      else if (isNew && it.source === '信義' && !CONFIG.NOTIFY_SINYI_NEW) { /* 信義新上架不通知，只記錄下來比對重複 */ }
       else if (isNew) {
         const dupOf = findDuplicate(it);
-        if (it.owner && !(dupOf && store.ownerPrice[dupOf])) ownerItems.push({ ...it, alsoAgent: Boolean(dupOf) }); // 仲介也有刊登時照樣通知
+        const syDup = it.owner ? findSinyiDuplicate(it) : null;
+        if (syDup) dups.push(`${it.key}＝${syDup}（屋主自售，信義也在賣）`);
+        else if (it.owner && !(dupOf && store.ownerPrice[dupOf])) ownerItems.push({ ...it, alsoAgent: Boolean(dupOf) }); // 其他仲介也有刊登時照樣通知
         else if (dupOf) dups.push(`${it.key}＝${dupOf}`); else newItems.push(it);
       }
       if (it.owner && it.priceNum && !store.ownerPrice[it.key]) store.ownerPrice[it.key] = it.priceNum;
@@ -512,7 +522,7 @@ async function checkOnce() {
         ownerCount += list.length;
         for (const it of list) {
           const old = store.ownerPrice[it.key];
-          if (!isExcluded(it)) {
+          if (!isExcluded(it) && !findSinyiDuplicate(it)) { // 信義也在賣的不通知（新刊登、降價都一樣）
             if (old && it.priceNum && it.priceNum < old) { ownerItems.push({ ...it, oldPrice: old }); ownerDrops++; }
             else if (!old && !store.seen[it.key] && store.seeded[seedKey]) ownerItems.push(it);
           }
